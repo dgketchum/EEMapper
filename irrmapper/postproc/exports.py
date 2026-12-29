@@ -9,16 +9,18 @@ line so the exported images are unchanged.
 """
 
 import os
+from datetime import date
 
 import ee
 
-from irrmapper.assets.ops import copy_asset
+from irrmapper.assets.ops import copy_asset, list_assets
 from irrmapper.ingest.cdl import get_cdl
 from irrmapper.ingest.landsat import landsat_composites
 
 
-def export_special(cfg, input_coll, out_coll, roi, state, years, start_tasks=True,
-                   extra_props=None):
+def export_special(
+    cfg, input_coll, out_coll, roi, state, years, start_tasks=True, extra_props=None
+):
     """Post-process raw RF classifications for one state over the given years.
 
     Rules come from cfg.postproc[state]. With start_tasks=False the export
@@ -105,6 +107,50 @@ def export_special(cfg, input_coll, out_coll, roi, state, years, start_tasks=Tru
         if start_tasks:
             task.start()
             print(year, _id)
+        tasks.append(task)
+
+    return tasks
+
+
+def export_boolean(in_coll, out_coll, state, years, start_tasks=True, extra_props=None):
+    """Mask post-processed classifications to irrigated-only for one state.
+
+    Ports legacy/assets_cli.py::convert_to_boolean_and_export, which fed the
+    public version1_2 collection: keep the source properties, add
+    postprocessing_date, mask to class 0 (irrigated), export at 30 m with
+    mode pyramiding. Limited to the given state-years instead of the whole
+    collection, and an existing destination asset is skipped as before.
+    extra_props (run provenance) are merged into the exported properties.
+    """
+    existing = set(list_assets(out_coll))
+    tasks = []
+    for year in years:
+        desc = "{}_{}".format(state, year)
+        src = os.path.join(in_coll, desc)
+        dst = os.path.join(out_coll, desc)
+        if dst in existing:
+            print("{} exists, skipping".format(dst))
+            continue
+
+        i = ee.Image(src)
+        info = i.getInfo()["properties"]
+        info["postprocessing_date"] = date.today().strftime("%Y-%m-%d")
+        if extra_props:
+            info.update(extra_props)
+        i = i.mask(i.eq(0))
+        i = i.set(info)
+
+        task = ee.batch.Export.image.toAsset(
+            image=i,
+            description=desc,
+            assetId=dst,
+            scale=30,
+            pyramidingPolicy={".default": "mode"},
+            maxPixels=1e13,
+        )
+        if start_tasks:
+            task.start()
+            print(dst)
         tasks.append(task)
 
     return tasks

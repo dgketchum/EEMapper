@@ -17,6 +17,7 @@ import pytest
 from irrmapper import cli as runner
 from irrmapper.cli import (
     feature_list,
+    plan_boolean,
     plan_classify,
     plan_extract,
     plan_postprocess,
@@ -94,6 +95,16 @@ def test_postprocess_years_override(cfg):
     assert p["years"] == [2001, 2002]
 
 
+def test_boolean_plan_reads_comp_writes_version1_2(cfg):
+    """boolean masks the post-processed collection into the one behind the
+    public catalog (legacy convert_to_boolean_and_export's in/out pair)."""
+    p = plan_boolean(cfg, states=["MT"], years=[2026])[0]
+    assert p["in_coll"] == "projects/ee-dgketchum/assets/IrrMapper/IrrMapperComp"
+    assert p["out_coll"] == "projects/ee-dgketchum/assets/IrrMapper/version1_2"
+    assert p["state"] == "MT"
+    assert p["years"] == [2026]
+
+
 # --------------------------------------------------------------------------- #
 # extract and rasters plans
 # --------------------------------------------------------------------------- #
@@ -150,6 +161,7 @@ def test_dry_run_makes_no_ee_calls(cfg, monkeypatch):
         dry_run=True,
     )
     runner.run_rasters(cfg, years=[2025], states=["MT"], dry_run=True)
+    runner.run_boolean(cfg, states=["MT"], dry_run=True)
 
     assert mock_auth.mock_calls == []
     assert mock_extracts.mock_calls == []
@@ -205,6 +217,32 @@ def test_run_postprocess_execute_stamps_provenance(cfg, monkeypatch, tmp_path):
     args, kwargs = mock_postproc.export_special.call_args
     assert args[0] is cfg
     assert "run_config_sha256" in kwargs["extra_props"]
+
+
+def test_run_boolean_execute_stamps_provenance(cfg, monkeypatch, tmp_path):
+    """Executing boolean calls export_boolean once per state with the plan
+    kwargs plus provenance extra_props."""
+    mock_auth = MagicMock(name="auth")
+    mock_auth.is_authorized.return_value = True
+    monkeypatch.setattr("irrmapper.cli.auth", mock_auth)
+    mock_postproc = MagicMock(name="postproc")
+    monkeypatch.setattr("irrmapper.cli.postproc", mock_postproc)
+    monkeypatch.setattr(
+        "irrmapper.cli.write_manifest",
+        lambda manifest, out_dir: str(tmp_path / "manifest.json"),
+    )
+
+    runner.run_boolean(
+        cfg, states=["MT", "WY"], years=[2026], dry_run=False, config_path=CONFIG_PATH
+    )
+
+    assert mock_postproc.export_boolean.call_count == 2
+    kwargs = dict(mock_postproc.export_boolean.call_args_list[0].kwargs)
+    extra = kwargs.pop("extra_props")
+    expected = plan_boolean(cfg, states=["MT"], years=[2026])[0]
+    expected.pop("stage")
+    assert kwargs == expected
+    assert "run_config_sha256" in extra
 
 
 # --------------------------------------------------------------------------- #
