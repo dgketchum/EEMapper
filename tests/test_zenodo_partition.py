@@ -14,6 +14,11 @@ from shapely.geometry import box  # noqa: E402
 
 from irrmapper.postproc.zenodo import (  # noqa: E402
     NODATA,
+    _description,
+    _product_of,
+    file_stats,
+    package,
+    package_year,
     partition,
     partition_one,
     state_id_raster,
@@ -144,3 +149,147 @@ def test_partition_is_exact(raw):
     assert (va | vb)[:10].all(), "a pixel inside the union is nodata"
     assert (a[:10, 11:13] == NODATA).all()  # AA's spill cut away
     assert int((a == 1).sum()) == 1  # only AA's own irrigated pixel remains
+
+
+# --------------------------------------------------------------------------- #
+# 4-class product
+# --------------------------------------------------------------------------- #
+def test_4class_names_keep_state_and_year_positions():
+    """The _4class suffix leaves state and year at split('_') indices 3 and 4,
+    which every stage parses."""
+    d = _description("MT", 2025, "4class")
+    assert d == "IrrMapper_v1_2_MT_2025_4class"
+    assert d.split("_")[3:5] == ["MT", "2025"]
+    assert _product_of(d) == "4class"
+    assert _product_of(_description("MT", 2025)) == "binary"
+
+
+def test_partition_one_4class_fills_from_4class_neighbour(raw):
+    """A 4-class file is filled from the neighbour's 4-class file, never from
+    the binary file of the same state-year sitting in the same directory."""
+    raw_dir, out_dir, bdir = raw
+    out_dir.mkdir()
+    a = np.full((11, 13), 2, dtype="uint8")  # uncultivated
+    a[:, 0] = NODATA
+    a[-1, :] = NODATA
+    a[:, 11:13] = 3  # AA's 4-class spill over BB: wetland
+    _write(raw_dir / "IrrMapper_v1_2_AA_2021_4class.tif", a, -15, 315)
+    b = np.full((11, 13), 1, dtype="uint8")  # rainfed
+    b[:, 2:4] = NODATA
+    b[-1, :] = NODATA
+    _write(raw_dir / "IrrMapper_v1_2_BB_2021_4class.tif", b, 255, 315)
+    desc, n_in, n_hole, filled, left = partition_one(
+        "IrrMapper_v1_2_BB_2021_4class",
+        str(raw_dir),
+        str(out_dir),
+        str(bdir),
+        NEIGHBOURS,
+        STATES,
+    )
+    assert (n_in, n_hole, filled, left) == (100, 20, 20, 0)
+    with rasterio.open(out_dir / "IrrMapper_v1_2_BB_2021_4class.tif") as ds:
+        out = ds.read(1)
+    assert (out[:10, 2:4] == 3).all()  # from AA's 4-class spill, not binary 1
+    assert (out[:, 0:2] == NODATA).all()
+
+
+def test_file_stats_4class_counts_classes(tmp_path):
+    arr = np.array([[0, 1, 2, 3], [3, 3, NODATA, NODATA]], dtype="uint8")
+    path = tmp_path / "IrrMapper_v1_2_AA_2021_4class.tif"
+    _write(path, arr, 15, 75)
+    rec = file_stats(str(path))
+    assert rec["product"] == "4class"
+    assert (
+        rec["n_irrigated"],
+        rec["n_rainfed"],
+        rec["n_uncultivated"],
+        rec["n_wetland"],
+    ) == (1, 1, 1, 3)
+    assert rec["n_nodata"] == 2 and rec["n_other_values"] == 0
+    assert rec["irrigated_frac"] == pytest.approx(1 / 6)
+
+
+def test_file_stats_binary_flags_class_values(tmp_path):
+    """A 2 or 3 in a binary file is an invalid value."""
+    arr = np.array([[0, 1, 2, 3]], dtype="uint8")
+    path = tmp_path / "IrrMapper_v1_2_AA_2021.tif"
+    _write(path, arr, 15, 45)
+    rec = file_stats(str(path))
+    assert rec["n_other_values"] == 2
+
+
+@pytest.fixture
+def albers(tmp_path):
+    """Partitioned binary and 4-class files for two states, 2025 and 2026."""
+    bdir = tmp_path / "bounds"
+    bdir.mkdir()
+    for st in STATES:
+        (bdir / f"{st}.fgb").write_bytes(b"fgb")
+    dirs = {"binary": tmp_path / "bin", "4class": tmp_path / "four"}
+    for product, d in dirs.items():
+        d.mkdir()
+        (d / "grids.json").write_text("{}")
+        for st in STATES:
+            for yr in (2025, 2026):
+                _write(
+                    d / (_description(st, yr, product) + ".tif"),
+                    np.zeros((2, 2), dtype="uint8"),
+                    15,
+                    75,
+                )
+    out = tmp_path / "deposit"
+    out.mkdir()
+    (out / "README.md").write_text("readme")
+    return dirs, bdir, out
+
+
+def test_package_4class_state_zip_and_merged_sums(albers):
+    """4-class state zips hold only 4-class files for the requested years, and
+    the checksum lists keep the binary entries written before."""
+    import zipfile
+
+    dirs, bdir, out = albers
+    package(str(dirs["binary"]), str(out), str(bdir), STATES, years=[2025])
+    package(
+        str(dirs["4class"]), str(out), str(bdir), STATES, product="4class", years=[2025]
+    )
+    with zipfile.ZipFile(out / "IrrMapper_v1_2_AA_4class.zip") as z:
+        tifs = [n for n in z.namelist() if n.endswith(".tif")]
+    assert tifs == ["IrrMapper_v1_2_AA_2025_4class.tif"]
+    sums = (out / "SHA256SUMS_zip.txt").read_text()
+    for name in ("IrrMapper_v1_2_AA.zip", "IrrMapper_v1_2_AA_4class.zip"):
+        assert name in sums
+    assert "2026" not in (out / "SHA256SUMS_tif.txt").read_text()
+
+
+def test_package_year_holds_both_products_for_every_state(albers):
+    import zipfile
+
+    dirs, bdir, out = albers
+    package_year(
+        2026, {k: str(v) for k, v in dirs.items()}, str(out), str(bdir), states=STATES
+    )
+    with zipfile.ZipFile(out / "IrrMapper_v1_2_2026.zip") as z:
+        names = set(z.namelist())
+    assert {"README.md", "grids.json", "boundary_AA.fgb", "boundary_BB.fgb"} <= names
+    tifs = sorted(n for n in names if n.endswith(".tif"))
+    assert tifs == [
+        "IrrMapper_v1_2_AA_2026.tif",
+        "IrrMapper_v1_2_AA_2026_4class.tif",
+        "IrrMapper_v1_2_BB_2026.tif",
+        "IrrMapper_v1_2_BB_2026_4class.tif",
+    ]
+    assert "IrrMapper_v1_2_2026.zip" in (out / "SHA256SUMS_zip.txt").read_text()
+
+
+def test_package_year_requires_every_state(albers):
+    dirs, bdir, out = albers
+    os.remove(dirs["4class"] / "IrrMapper_v1_2_BB_2026_4class.tif")
+    with pytest.raises(FileNotFoundError, match="BB"):
+        package_year(
+            2026,
+            {k: str(v) for k, v in dirs.items()},
+            str(out),
+            str(bdir),
+            states=STATES,
+        )

@@ -30,6 +30,16 @@ API: create or resume a draft deposition, metadata, files with MD5 check; no
 publish unless asked) and ``cancel``. ``submit --grid albers`` does the re-gridding on EE instead; kept
 as an option, not the default path.
 
+Two products share every stage: ``binary`` (``version1_2``, the irrigation
+mask above, files ``IrrMapper_v1_2_{ST}_{YEAR}.tif``) and ``4class``
+(``IrrMapperComp``, the post-processed classes 0 irrigated, 1 rainfed,
+2 uncultivated, 3 wetland, 255 nodata, files
+``IrrMapper_v1_2_{ST}_{YEAR}_4class.tif``). The suffix keeps state and year at
+the same positions in every file name. Deposit layout: per-state zips for
+1985-2025 (``IrrMapper_v1_2_{ST}.zip``, ``IrrMapper_v1_2_{ST}_4class.zip``),
+then one zip per later year with both products for all states
+(``IrrMapper_v1_2_{YEAR}.zip``, ``package_year``).
+
 The export region must be the asset's exact pixel rectangle (see
 ``native_grid``): the 2026-09-22 QGIS review found a 1-10 px frame of 0 around
 every file exported with ``img.geometry()`` as the region.
@@ -51,6 +61,16 @@ import ee
 from irrmapper.assets.ops import list_assets
 
 DEFAULT_COLLECTION = "projects/ee-dgketchum/assets/IrrMapper/version1_2"
+COMP_COLLECTION = "projects/ee-dgketchum/assets/IrrMapper/IrrMapperComp"
+# file suffix and valid data values per product (NODATA aside)
+PRODUCTS = {
+    "binary": {"collection": DEFAULT_COLLECTION, "suffix": "", "values": (0, 1)},
+    "4class": {
+        "collection": COMP_COLLECTION,
+        "suffix": "_4class",
+        "values": (0, 1, 2, 3),
+    },
+}
 DEFAULT_BUCKET = "wudr"
 DEFAULT_PREFIX = "irrmapper_zenodo_v1_2"
 DEFAULT_BOUNDARIES = "users/dgketchum/boundaries"
@@ -93,8 +113,14 @@ GRIDS = ("native", "albers")
 STATES = ["AZ", "CA", "CO", "ID", "MT", "NM", "NV", "OR", "UT", "WA", "WY"]
 
 
-def _description(state, year):
-    return "IrrMapper_v1_2_{}_{}".format(state, year)
+def _description(state, year, product="binary"):
+    return "IrrMapper_v1_2_{}_{}{}".format(state, year, PRODUCTS[product]["suffix"])
+
+
+def _product_of(desc):
+    """``binary`` or ``4class`` from a file description (name without .tif)."""
+    parts = desc.split("_")
+    return "4class" if len(parts) > 5 and parts[5] == "4class" else "binary"
 
 
 def native_grid(asset_id, band="classification"):
@@ -151,8 +177,14 @@ def export_on_grid(
     prefix,
     cloud_optimized=True,
     band="classification",
+    product="binary",
 ):
-    """Start one export of ``asset_id`` on ``grid``; return (task, pixels)."""
+    """Start one export of ``asset_id`` on ``grid``; return (task, pixels).
+
+    ``binary`` remaps the version1_2 mask (0 irrigated, rest masked) to
+    1/0; ``4class`` keeps the IrrMapperComp class values. Both fill outside
+    the state with NODATA.
+    """
     crs, transform, region, pixels = grid
     src = ee.Image(asset_id)
     state = ee.FeatureCollection(roi).geometry()
@@ -160,14 +192,10 @@ def export_on_grid(
     # outside-state mask with NODATA explicitly after the clip. The clip
     # shrinks the footprint to the state, and unmask() defaults to
     # sameFootprint=True, so the fill must be told to extend past it.
-    img = (
-        src.select(band)
-        .eq(0)
-        .unmask(0)
-        .clip(state)
-        .unmask(NODATA, sameFootprint=False)
-        .toByte()
-    )
+    img = src.select(band)
+    if product == "binary":
+        img = img.eq(0).unmask(0)
+    img = img.clip(state).unmask(NODATA, sameFootprint=False).toByte()
     task = ee.batch.Export.image.toCloudStorage(
         image=img,
         description=description,
@@ -188,22 +216,24 @@ def submit(
     states,
     years,
     manifest_path,
-    collection=DEFAULT_COLLECTION,
+    collection=None,
     bucket=DEFAULT_BUCKET,
     prefix=DEFAULT_PREFIX,
     boundaries=DEFAULT_BOUNDARIES,
     cloud_optimized=True,
     grid="native",
+    product="binary",
 ):
     if grid not in GRIDS:
         raise ValueError("grid must be one of {}".format(GRIDS))
+    collection = collection or PRODUCTS[product]["collection"]
     manifest = _load_manifest(manifest_path)
     present = set(list_assets(collection))
     for state in states:
         roi = "{}/{}".format(boundaries, state)
         state_grid = albers_grid(roi) if grid == "albers" else None
         for year in years:
-            desc = _description(state, year)
+            desc = _description(state, year, product)
             if desc in manifest:
                 print("skip {} (already submitted)".format(desc))
                 continue
@@ -214,10 +244,18 @@ def submit(
                 continue
             g = state_grid if state_grid is not None else native_grid(asset_id)
             task, pixels = export_on_grid(
-                asset_id, roi, g, desc, bucket, prefix, cloud_optimized
+                asset_id,
+                roi,
+                g,
+                desc,
+                bucket,
+                prefix,
+                cloud_optimized,
+                product=product,
             )
             manifest[desc] = {
                 "asset": asset_id,
+                "product": product,
                 "task": task.id,
                 "grid": grid,
                 "crs": g[0] if grid == "albers" else "native",
@@ -475,72 +513,160 @@ def _sha256(path):
     return h.hexdigest()
 
 
+def _merge_sums(path, sums):
+    """Add ``sums`` to the SHA256 list at ``path``, keeping entries not in it."""
+    merged = {}
+    if os.path.exists(path):
+        with open(path) as f:
+            for line in f:
+                digest, name = line.rstrip("\n").split("  ", 1)
+                merged[name] = digest
+    merged.update(sums)
+    with open(path, "w") as f:
+        for k in sorted(merged):
+            f.write("{}  {}\n".format(merged[k], k))
+
+
+def _tifs(albers_dir, product, state=None, years=None):
+    """GeoTIFF names of ``product`` in ``albers_dir``, optionally one state/years."""
+    out = []
+    for f in sorted(os.listdir(albers_dir)):
+        if not (f.startswith("IrrMapper_v1_2_") and f.endswith(".tif")):
+            continue
+        desc = f[:-4]
+        if _product_of(desc) != product:
+            continue
+        st, yr = desc.split("_")[3], int(desc.split("_")[4])
+        if state and st != state:
+            continue
+        if years and yr not in years:
+            continue
+        out.append(f)
+    return out
+
+
+def _write_zip(dst, members):
+    """Stored (not deflated) zip of ``[(path, arcname)]``; the GeoTIFFs are LZW."""
+    t0 = time.time()
+    with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_STORED) as z:
+        for path, arc in members:
+            z.write(path, arc)
+    print(
+        "{}  {} members  {:.0f} MB  {:.0f} s".format(
+            os.path.basename(dst),
+            len(members),
+            os.path.getsize(dst) / 1e6,
+            time.time() - t0,
+        ),
+        flush=True,
+    )
+
+
 def package(
     albers_dir=DEFAULT_ALBERS_DIR,
     out_dir=DEFAULT_DEPOSIT_DIR,
     boundary_dir=DEFAULT_BOUNDARY_DIR,
     states=STATES,
     overwrite=False,
+    product="binary",
+    years=None,
 ):
     """Zip the Albers GeoTIFFs one archive per state for the Zenodo deposit.
 
-    ``out_dir/IrrMapper_v1_2_{ST}.zip`` holds every year of the state plus
-    ``README.md``, ``grids.json`` and the state's boundary polygon. The
-    GeoTIFFs are already LZW-compressed, so members are stored, not deflated.
-    Also writes ``SHA256SUMS_tif.txt`` (every GeoTIFF) and ``SHA256SUMS_zip.txt``
-    (every archive) in ``out_dir``. ``README.md`` must already be in ``out_dir``.
+    ``out_dir/IrrMapper_v1_2_{ST}{suffix}.zip`` holds every year of the
+    state (or only ``years``) for ``product`` plus ``README.md``,
+    ``grids.json`` and the state's boundary polygon. The GeoTIFFs are already
+    LZW-compressed, so members are stored, not deflated. Adds the checksums
+    to ``SHA256SUMS_tif.txt`` (every GeoTIFF) and ``SHA256SUMS_zip.txt``
+    (every archive) in ``out_dir``, keeping entries from earlier calls.
+    ``README.md`` must already be in ``out_dir``.
     """
     readme = os.path.join(out_dir, "README.md")
     grids = os.path.join(albers_dir, "grids.json")
     for required in (readme, grids):
         if not os.path.exists(required):
             raise FileNotFoundError(required)
+    suffix = PRODUCTS[product]["suffix"]
     tif_sums = {}
     zip_sums = {}
     for state in states:
-        tifs = sorted(
-            f
-            for f in os.listdir(albers_dir)
-            if f.startswith("IrrMapper_v1_2_{}_".format(state)) and f.endswith(".tif")
-        )
+        tifs = _tifs(albers_dir, product, state, years)
         if not tifs:
             raise FileNotFoundError(
-                "no GeoTIFFs for {} in {}".format(state, albers_dir)
+                "no {} GeoTIFFs for {} in {}".format(product, state, albers_dir)
             )
         for f in tifs:
             tif_sums[f] = _sha256(os.path.join(albers_dir, f))
-        dst = os.path.join(out_dir, "IrrMapper_v1_2_{}.zip".format(state))
+        dst = os.path.join(out_dir, "IrrMapper_v1_2_{}{}.zip".format(state, suffix))
         if os.path.exists(dst) and not overwrite:
             print("skip {} (exists)".format(os.path.basename(dst)))
         else:
-            t0 = time.time()
-            with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_STORED) as z:
-                z.write(readme, "README.md")
-                z.write(grids, "grids.json")
-                z.write(
+            members = [
+                (readme, "README.md"),
+                (grids, "grids.json"),
+                (
                     os.path.join(boundary_dir, state + ".fgb"),
                     "boundary_{}.fgb".format(state),
-                )
-                for f in tifs:
-                    z.write(os.path.join(albers_dir, f), f)
-            print(
-                "{}  {} GeoTIFFs  {:.0f} MB  {:.0f} s".format(
-                    os.path.basename(dst),
-                    len(tifs),
-                    os.path.getsize(dst) / 1e6,
-                    time.time() - t0,
                 ),
-                flush=True,
-            )
+            ] + [(os.path.join(albers_dir, f), f) for f in tifs]
+            _write_zip(dst, members)
         zip_sums[os.path.basename(dst)] = _sha256(dst)
-    for name, sums in (
-        ("SHA256SUMS_tif.txt", tif_sums),
-        ("SHA256SUMS_zip.txt", zip_sums),
-    ):
-        with open(os.path.join(out_dir, name), "w") as f:
-            for k in sorted(sums):
-                f.write("{}  {}\n".format(sums[k], k))
+    _merge_sums(os.path.join(out_dir, "SHA256SUMS_tif.txt"), tif_sums)
+    _merge_sums(os.path.join(out_dir, "SHA256SUMS_zip.txt"), zip_sums)
     print("{} GeoTIFFs in {} archives".format(len(tif_sums), len(zip_sums)))
+    return tif_sums, zip_sums
+
+
+def package_year(
+    year,
+    albers_dirs,
+    out_dir=DEFAULT_DEPOSIT_DIR,
+    boundary_dir=DEFAULT_BOUNDARY_DIR,
+    states=STATES,
+    overwrite=False,
+):
+    """One archive for a year added after the initial release: all states, all products.
+
+    ``albers_dirs`` maps product to its partitioned Albers directory, e.g.
+    ``{"binary": ..., "4class": ...}``. ``out_dir/IrrMapper_v1_2_{YEAR}.zip``
+    holds ``README.md``, ``grids.json`` (from the binary directory; the grids
+    are per state, not per product), every state's boundary polygon and every
+    product's GeoTIFF for the year. A state missing from any product raises.
+    Checksums are merged into the SHA256 lists like ``package``.
+    """
+    readme = os.path.join(out_dir, "README.md")
+    grids = os.path.join(
+        albers_dirs.get("binary", next(iter(albers_dirs.values()))), "grids.json"
+    )
+    for required in (readme, grids):
+        if not os.path.exists(required):
+            raise FileNotFoundError(required)
+    members = [(readme, "README.md"), (grids, "grids.json")]
+    members += [
+        (os.path.join(boundary_dir, st + ".fgb"), "boundary_{}.fgb".format(st))
+        for st in states
+    ]
+    tif_sums = {}
+    for product, adir in albers_dirs.items():
+        for state in states:
+            tifs = _tifs(adir, product, state, [year])
+            if len(tifs) != 1:
+                raise FileNotFoundError(
+                    "{} {} {}: expected 1 GeoTIFF in {}, found {}".format(
+                        product, state, year, adir, len(tifs)
+                    )
+                )
+            path = os.path.join(adir, tifs[0])
+            tif_sums[tifs[0]] = _sha256(path)
+            members.append((path, tifs[0]))
+    dst = os.path.join(out_dir, "IrrMapper_v1_2_{}.zip".format(year))
+    if os.path.exists(dst) and not overwrite:
+        print("skip {} (exists)".format(os.path.basename(dst)))
+    else:
+        _write_zip(dst, members)
+    zip_sums = {os.path.basename(dst): _sha256(dst)}
+    _merge_sums(os.path.join(out_dir, "SHA256SUMS_tif.txt"), tif_sums)
+    _merge_sums(os.path.join(out_dir, "SHA256SUMS_zip.txt"), zip_sums)
     return tif_sums, zip_sums
 
 
@@ -613,7 +739,8 @@ def partition_one(
         if state not in (a, b):
             continue
         nb = b if a == state else a
-        nb_path = os.path.join(raw_dir, "IrrMapper_v1_2_{}_{}.tif".format(nb, year))
+        nb_desc = _description(nb, year, _product_of(desc))
+        nb_path = os.path.join(raw_dir, nb_desc + ".tif")
         if not os.path.exists(nb_path):
             continue
         with rasterio.open(nb_path) as nd:
@@ -736,7 +863,11 @@ def partition(
 
 
 def file_stats(path, grids=None):
-    """Pixel counts of 0/1/255 and grid conformance of one Albers GeoTIFF."""
+    """Pixel counts per value and grid conformance of one Albers GeoTIFF.
+
+    Values outside the product's set (0/1 binary, 0-3 4class) and NODATA
+    count as ``n_other_values`` and fail ``grid_ok``.
+    """
     import numpy as np
     import rasterio
 
@@ -758,16 +889,25 @@ def file_stats(path, grids=None):
             "x0": t.c,
             "y1": t.f,
         }
-    other = int(counts.sum() - counts[0] - counts[1] - counts[255])
+    product = _product_of(desc)
+    values = PRODUCTS[product]["values"]
+    n_data = int(sum(counts[v] for v in values))
+    other = int(counts.sum() - n_data - counts[NODATA])
+    # binary: 1 irrigated; 4class: 0 irrigated
+    n_irr = int(counts[1] if product == "binary" else counts[0])
+    rec["product"] = product
+    if product == "binary":
+        rec.update({"n_irrigated": n_irr, "n_not_irrigated": int(counts[0])})
+    else:
+        for v, name in zip(values, ("irrigated", "rainfed", "uncultivated", "wetland")):
+            rec["n_" + name] = int(counts[v])
     rec.update(
         {
-            "n_irrigated": int(counts[1]),
-            "n_not_irrigated": int(counts[0]),
-            "n_nodata": int(counts[255]),
+            "n_nodata": int(counts[NODATA]),
             "n_other_values": other,
-            "irrigated_km2": float(counts[1] * SCALE * SCALE / 1e6),
-            "state_km2": float((counts[0] + counts[1]) * SCALE * SCALE / 1e6),
-            "irrigated_frac": float(counts[1] / max(1, counts[0] + counts[1])),
+            "irrigated_km2": float(n_irr * SCALE * SCALE / 1e6),
+            "state_km2": float(n_data * SCALE * SCALE / 1e6),
+            "irrigated_frac": float(n_irr / max(1, n_data)),
         }
     )
     g = (grids or {}).get(state)
@@ -839,8 +979,14 @@ def upload(
     sandbox=False,
     publish=False,
     token=None,
+    new_version_of=None,
 ):
     """Create or resume a Zenodo deposition, set metadata, upload the deposit files.
+
+    ``new_version_of`` (a published deposition id) opens a new-version draft
+    of that record instead; it starts with the previous version's files, so
+    unchanged files are skipped and changed ones (README, checksum lists)
+    are deleted from the draft and re-uploaded.
 
     Uses the token in ``$ZENODO_TOKEN`` (``$ZENODO_SANDBOX_TOKEN`` with
     ``sandbox``) and ``deposit_dir/zenodo_metadata.json``. Uploads every
@@ -862,7 +1008,18 @@ def upload(
     with open(os.path.join(deposit_dir, "zenodo_metadata.json")) as f:
         metadata = json.load(f)
 
-    if deposition is None:
+    if new_version_of is not None:
+        r = requests.post(
+            "{}/deposit/depositions/{}/actions/newversion".format(api, new_version_of),
+            headers=auth,
+            timeout=60,
+        )
+        r.raise_for_status()
+        deposition = int(
+            r.json()["links"]["latest_draft"].rstrip("/").rsplit("/", 1)[1]
+        )
+        print("new-version draft {} of {}".format(deposition, new_version_of))
+    elif deposition is None:
         r = requests.post(
             "{}/deposit/depositions".format(api), json={}, headers=auth, timeout=60
         )
@@ -877,6 +1034,7 @@ def upload(
     present = {
         f["filename"]: f["checksum"].replace("md5:", "") for f in dep.get("files", [])
     }
+    file_ids = {f["filename"]: f["id"] for f in dep.get("files", [])}
 
     names = sorted(
         n
@@ -889,6 +1047,12 @@ def upload(
         if present.get(name) == local:
             print("skip {} (already uploaded)".format(name))
             continue
+        if name in present:
+            r = requests.delete(
+                "{}/files/{}".format(url, file_ids[name]), headers=auth, timeout=60
+            )
+            r.raise_for_status()
+            print("replacing {}".format(name))
         t0 = time.time()
         with open(path, "rb") as f:
             r = requests.put(
@@ -916,7 +1080,7 @@ def upload(
     return deposition
 
 
-def seams(albers_dir=DEFAULT_ALBERS_DIR, year=2021, pairs=NEIGHBOURS):
+def seams(albers_dir=DEFAULT_ALBERS_DIR, year=2021, pairs=NEIGHBOURS, product="binary"):
     """Pixels where both rasters of a neighbouring pair carry data (not 255).
 
     On the shared lattice the two files are compared window for window over
@@ -928,8 +1092,8 @@ def seams(albers_dir=DEFAULT_ALBERS_DIR, year=2021, pairs=NEIGHBOURS):
 
     out = {}
     for a, b in pairs:
-        pa = os.path.join(albers_dir, "IrrMapper_v1_2_{}_{}.tif".format(a, year))
-        pb = os.path.join(albers_dir, "IrrMapper_v1_2_{}_{}.tif".format(b, year))
+        pa = os.path.join(albers_dir, _description(a, year, product) + ".tif")
+        pb = os.path.join(albers_dir, _description(b, year, product) + ".tif")
         with rasterio.open(pa) as da, rasterio.open(pb) as db:
             x0 = max(da.bounds.left, db.bounds.left)
             x1 = min(da.bounds.right, db.bounds.right)
@@ -981,7 +1145,10 @@ def main(argv=None):
     s.add_argument("--states", nargs="+", default=STATES)
     s.add_argument("--years", nargs="+", type=int, required=True)
     s.add_argument("--manifest", required=True)
-    s.add_argument("--collection", default=DEFAULT_COLLECTION)
+    s.add_argument("--product", choices=sorted(PRODUCTS), default="binary")
+    s.add_argument(
+        "--collection", default=None, help="default: the product's EE collection"
+    )
     s.add_argument("--bucket", default=DEFAULT_BUCKET)
     s.add_argument("--prefix", default=DEFAULT_PREFIX)
     s.add_argument("--boundaries", default=DEFAULT_BOUNDARIES)
@@ -1038,6 +1205,18 @@ def main(argv=None):
     p.add_argument("--boundary-dir", default=DEFAULT_BOUNDARY_DIR)
     p.add_argument("--states", nargs="+", default=STATES)
     p.add_argument("--overwrite", action="store_true")
+    p.add_argument("--product", choices=sorted(PRODUCTS), default="binary")
+    p.add_argument("--years", nargs="+", type=int, default=None)
+
+    y = sub.add_parser(
+        "package-year", help="one zip of a later year: all states, both products"
+    )
+    y.add_argument("--year", type=int, required=True)
+    y.add_argument("--binary-dir", default=DEFAULT_ALBERS_DIR)
+    y.add_argument("--fourclass-dir", required=True)
+    y.add_argument("--out-dir", default=DEFAULT_DEPOSIT_DIR)
+    y.add_argument("--boundary-dir", default=DEFAULT_BOUNDARY_DIR)
+    y.add_argument("--overwrite", action="store_true")
 
     t = sub.add_parser("stats", help="pixel counts and grid check of every Albers file")
     t.add_argument("--albers-dir", default=DEFAULT_ALBERS_DIR)
@@ -1049,10 +1228,17 @@ def main(argv=None):
     u.add_argument("--deposition", type=int, default=None, help="resume this id")
     u.add_argument("--sandbox", action="store_true", help="use sandbox.zenodo.org")
     u.add_argument("--publish", action="store_true", help="publish after upload")
+    u.add_argument(
+        "--new-version-of",
+        type=int,
+        default=None,
+        help="open a new-version draft of this published deposition",
+    )
 
     m = sub.add_parser("seams", help="count data overlap between neighbouring states")
     m.add_argument("--albers-dir", default=DEFAULT_ALBERS_DIR)
     m.add_argument("--year", type=int, default=2021)
+    m.add_argument("--product", choices=sorted(PRODUCTS), default="binary")
 
     x = sub.add_parser("cancel", help="cancel queued/running tasks in the manifest")
     x.add_argument("--manifest", required=True)
@@ -1063,10 +1249,16 @@ def main(argv=None):
         fetch(args.bucket, args.prefix, args.tif_dir)
         return
     if args.cmd == "seams":
-        seams(args.albers_dir, args.year)
+        seams(args.albers_dir, args.year, product=args.product)
         return
     if args.cmd == "upload":
-        upload(args.deposit_dir, args.deposition, args.sandbox, args.publish)
+        upload(
+            args.deposit_dir,
+            args.deposition,
+            args.sandbox,
+            args.publish,
+            new_version_of=args.new_version_of,
+        )
         return
     if args.cmd == "stats":
         stats(args.albers_dir, args.out_csv, args.jobs)
@@ -1088,6 +1280,17 @@ def main(argv=None):
             args.out_dir,
             args.boundary_dir,
             states=args.states,
+            overwrite=args.overwrite,
+            product=args.product,
+            years=args.years,
+        )
+        return
+    if args.cmd == "package-year":
+        package_year(
+            args.year,
+            {"binary": args.binary_dir, "4class": args.fourclass_dir},
+            args.out_dir,
+            args.boundary_dir,
             overwrite=args.overwrite,
         )
         return
@@ -1116,12 +1319,13 @@ def main(argv=None):
             args.states,
             args.years,
             args.manifest,
-            collection=args.collection,
+            collection=args.collection or PRODUCTS[args.product]["collection"],
             bucket=args.bucket,
             prefix=args.prefix,
             boundaries=args.boundaries,
             cloud_optimized=not args.no_cog,
             grid=args.grid,
+            product=args.product,
         )
     else:
         report(args.manifest)
